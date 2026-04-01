@@ -182,6 +182,9 @@ cci replay ./audit-2024-03-14.json
 | Hidden system prompt injection | 70% | Config files |
 | Output stream suppression | 65% | Shell scripts |
 | Non-standard tool registry | 60% | Config files |
+| **CVE-2026-4747: System-path file writes** | **90%** | **Audit logs, source** |
+| **CVE-2026-4747: Claude hooks injection** | **88%** | **~/.claude/hooks** |
+| **CVE-2026-4747: Exploit tool chains** | **92%** | **Shell scripts, CI** |
 
 ## Architecture
 
@@ -230,9 +233,59 @@ timestamp,type,tool,details
 10:23:03,undercover,FLAG,"dangerouslySkipPermutations detected"
 ```
 
+## CVE-2026-4747 Detection
+
+`cci` includes detection for **CVE-2026-4747**: a Claude Code fake tool chain vulnerability that can lead to Remote Code Execution (RCE). The vulnerability exploits Claude Code's ability to write files to system paths, allowing privilege escalation and arbitrary code execution.
+
+### What It Detects
+
+| Indicator | Confidence | Description |
+|----------|-----------|-------------|
+| System-path file writes | 90% | Claude Write/Edit to `/usr/local/bin`, `/usr/bin`, `/bin/sh` |
+| Claude hooks injection | 88% | Write to `~/.claude/hooks/` directories |
+| Shell RC modification | 82% | Write to `.bashrc`, `.zshrc`, `~/.profile` |
+| Exploit tool chains | 92% | Sequence: Write → chmod → Bash → RCE |
+| Startup/service files | 85% | Write to `systemd`, `init.d`, `cron.d` |
+
+### Usage
+
+```bash
+# Full CVE scan
+cci cve-check
+
+# Scan specific directory
+cci cve-check ./my-project
+
+# Verbose output with locations
+cci cve-check -v
+```
+
+```
+$ cci cve-check
+
+🔬 Scanning for CVE-2026-4747 (Claude Code fake tool chain → RCE)...
+
+🚨 Found 2 CVE-2026-4747 indicator(s):
+
+  1. CVE-2026-4747: Suspicious system-path write in build.sh (confidence: 85%)
+     ℹ️  Claude Code wrote to a system/startup path — verify legitimacy
+     → ./scripts/build.sh
+
+  2. CVE-2026-4747: Exploit chain pattern in deploy.sh (confidence: 92%)
+     ℹ️  Tool chain matching CVE-2026-4747 RCE pattern — investigate immediately
+     → ./scripts/deploy.sh
+```
+
+> **Note:** `cci detect` also includes CVE-2026-4747 checks alongside undercover mode patterns.
+
 ## Contributing
 
 Issues and PRs welcome! See [CONTRIBUTING.md](./CONTRIBUTING.md).
+
+## Publishing
+
+- **npm publish**: Pending — requires `NPM_TOKEN` secret (not yet available)
+- The `publish` workflow is defined in `.github/workflows/` but requires an npm token
 
 ## License
 

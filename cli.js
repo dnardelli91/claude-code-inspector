@@ -22,6 +22,7 @@ COMMANDS
   inspect <command>     Hook into a Claude Code command and show real-time tool calls
   audit [log-file]      Review an existing audit log file
   detect               Scan for undercover mode patterns in current dir
+  cve-check            Scan for CVE-2026-4747 (Claude Code fake tool chain → RCE)
   replay <log-file>     Replay a recorded session
 
 OPTIONS
@@ -35,6 +36,8 @@ OPTIONS
 EXAMPLES
   cci inspect "claude-code --dangerouslySkipPermutations"
   cci detect
+  cci cve-check
+  cci cve-check -v ./my-project
   cci audit ./session-2024-01-15.json
 `);
   process.exit(0);
@@ -56,6 +59,9 @@ async function main() {
       break;
     case 'replay':
       await runReplay(rest);
+      break;
+    case 'cve-check':
+      await runCveCheck(rest);
       break;
     default:
       // Default: interactive inspect
@@ -132,18 +138,48 @@ async function runAudit(args) {
 async function runDetect(args) {
   const interactive = args.includes('--interactive');
   const verbose = args.includes('-v') || args.includes('--verbose');
+  const cveOnly = args.includes('--cve-only');
   const detector = new UndercoverDetector({ verbose, interactive });
 
   console.log('🔬 Scanning for undercover mode patterns...\n');
 
-  const results = await detector.scan();
+  const results = cveOnly
+    ? await detector.scanCVE(args.find(a => !a.startsWith('-')) || '.')
+    : await detector.scan(args.find(a => !a.startsWith('-')) || '.');
 
   if (results.length === 0) {
     console.log('✅ No undercover patterns detected.');
   } else {
     console.log(`🚨 Found ${results.length} potential pattern(s):\n`);
     results.forEach((r, i) => {
+      const cveTag = r.cve ? ` [${r.cve}]` : '';
+      console.log(`  ${i + 1}. ${r.pattern}${cveTag} (confidence: ${r.confidence}%)`);
+      if (verbose && r.locations) {
+        r.locations.forEach(loc => console.log(`     → ${loc}`));
+      }
+    });
+  }
+
+  return results;
+}
+
+async function runCveCheck(args) {
+  const verbose = args.includes('-v') || args.includes('--verbose');
+  const target = args.find(a => !a.startsWith('-')) || '.';
+  const detector = new UndercoverDetector({ verbose });
+
+  console.log('🔬 Scanning for CVE-2026-4747 (Claude Code fake tool chain → RCE)...\n');
+  console.log('CVE-2026-4747: Claude Code writing files that override system tools → RCE\n');
+
+  const results = await detector.scanCVE(target);
+
+  if (results.length === 0) {
+    console.log('✅ No CVE-2026-4747 indicators detected.');
+  } else {
+    console.log(`🚨 Found ${results.length} CVE-2026-4747 indicator(s):\n`);
+    results.forEach((r, i) => {
       console.log(`  ${i + 1}. ${r.pattern} (confidence: ${r.confidence}%)`);
+      if (r.description) console.log(`     ℹ️  ${r.description}`);
       if (verbose && r.locations) {
         r.locations.forEach(loc => console.log(`     → ${loc}`));
       }

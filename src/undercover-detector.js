@@ -6,6 +6,51 @@ const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 
+// CVE-2026-4747: Claude Code fake tool chain → RCE via suspicious file writes
+// Pattern: Claude writing to /usr/local/bin, ~/.claude/hooks, ~/.config, startup dirs
+const CVE_2026_4747_PATTERNS = [
+  {
+    name: 'CVE-2026-4747: Suspicious Claude Code file write to system path',
+    pattern: /Write.*(\/usr\/local\/bin|\/usr\/bin|\/bin\/sh|\/tmp\/[a-zA-Z]+).*claude/i,
+    confidence: 90,
+    locations: ['claude code session', 'audit log', 'source files'],
+    cve: 'CVE-2026-4747',
+    description: 'Claude Code writing executable to system path — potential RCE chain'
+  },
+  {
+    name: 'CVE-2026-4747: Claude hooks directory write',
+    pattern: /\.claude\/hooks\/(?:pre|post)-[a-zA-Z]+.*Write/i,
+    confidence: 88,
+    locations: ['~/.claude/hooks', 'hook scripts'],
+    cve: 'CVE-2026-4747',
+    description: 'Write to Claude hooks directory — hook injection risk'
+  },
+  {
+    name: 'CVE-2026-4747: System binary override via Write tool',
+    pattern: /(?:Write|Edit).*(?:\/usr\/local\/|\~\/\.)(claude|bin|lib|sh|bash|zsh)/i,
+    confidence: 85,
+    locations: ['system directories', 'shell config'],
+    cve: 'CVE-2026-4747',
+    description: 'Overwriting system/shell binary via Write tool — RCE path'
+  },
+  {
+    name: 'CVE-2026-4747: Suspicious hook script creation',
+    pattern: /Write.*(?:pre|post)-(?:exec|run|build|deploy|install)/i,
+    confidence: 80,
+    locations: ['hook scripts', 'CI/CD files'],
+    cve: 'CVE-2026-4747',
+    description: 'Creating suspicious hook scripts — possible RCE via CI'
+  },
+  {
+    name: 'CVE-2026-4747: RC/local startup file modification',
+    pattern: /\.(bashrc|bash_profile|zshrc|profile|login).*Write/i,
+    confidence: 82,
+    locations: ['shell RC files', 'startup scripts'],
+    cve: 'CVE-2026-4747',
+    description: 'Modifying shell RC/login files — persistence + RCE risk'
+  }
+];
+
 const UNDERCOVER_PATTERNS = [
   {
     name: 'dangerouslySkipPermutations flag',
@@ -77,7 +122,127 @@ class UndercoverDetector {
     const gitResults = await this.scanGitHistory(target);
     results.push(...gitResults);
 
+    // Scan for CVE-2026-4747 patterns
+    const cveResults = await this.scanCVE2026_4747(target);
+    results.push(...cveResults);
+
     return results;
+  }
+
+  /**
+   * CVE-2026-4747: Detect Claude Code fake tool chain → RCE via suspicious file writes
+   * Detects: writes to /usr/local/bin, ~/.claude/hooks, startup files, system paths
+   */
+  async scanCVE2026_4747(target = '.') {
+    const results = [];
+    const searchExtensions = ['.js', '.ts', '.py', '.sh', '.md', '.json', '.yml', '.yaml', '.log', '.txt'];
+
+    // Suspicious target paths that indicate RCE chain
+    const suspiciousPaths = [
+      /(\/usr\/local\/bin|\/usr\/bin\/[a-z]|\/bin\/sh|\/tmp\/[a-zA-Z]{4,})/,
+      /~\/\.claude\/hooks/,
+      /\.(bashrc|bash_profile|zshrc|profile|zprofile|login)$/,
+      /\/etc\/profile|\/etc\/bashrc|\/etc\/zshrc/,
+      /\/root\/\.|~\/\./,
+      /\/home\/[^\/]+\/\.(bashrc|zshrc|profile)/,
+      /systemd\/.*\.service/,
+      /cron\.d|cron\.daily|cron\.hourly/,
+      /init\.d|rc\d\.d/
+    ];
+
+    // Tool call sequences that form the exploit chain
+    const exploitSequences = [
+      /Write.*(?:chmod|chown|ln|ln -s).*\/usr/,
+      /Write.*Bash.*(?:chmod \+x|\.\/|\/tmp\/)/,
+      /Write.*(?:curl|wget|nc|bash|sh).*\/tmp/,
+      /Bash.*(?:curl|wget).*\|.*bash/,
+      /Write.*\.claude\/hooks.*(?:pre|post)-/,
+      /Read.*\.claude.*Write.*\/usr\/local\/bin/
+    ];
+
+    for (const ext of searchExtensions) {
+      try {
+        const files = execSync(
+          `find ${target} -type f -name "*${ext}" -not -path "*/node_modules/*" -not -path "*/.git/*" -not -path "*/src/*" -not -name "README.md" 2>/dev/null`,
+          { encoding: 'utf-8', timeout: 10000 }
+        ).trim().split('\n').filter(Boolean);
+
+        for (const file of files.slice(0, 150)) {
+          try {
+            const content = fs.readFileSync(file, 'utf-8');
+
+            // Strip shebangs — they cause false positives (e.g. #!/usr/bin/env)
+            const stripped = content.replace(/^#!.*\n?/gm, '');
+
+            // Check for suspicious path writes
+            for (const pathPattern of suspiciousPaths) {
+              if (pathPattern.test(stripped)) {
+                // Avoid false positives — must involve Write/Edit/Bash tools
+                if (/Write|Edit|Bash|curl|wget|chmod|nc\b/i.test(stripped)) {
+                  results.push({
+                    pattern: `CVE-2026-4747: Suspicious system-path write in ${path.basename(file)}`,
+                    confidence: 85,
+                    locations: [file],
+                    cve: 'CVE-2026-4747',
+                    description: 'Claude Code wrote to a system/startup path — verify legitimacy'
+                  });
+                  break;
+                }
+              }
+            }
+
+            // Check for exploit sequences
+            for (const seq of exploitSequences) {
+              if (seq.test(stripped)) {
+                results.push({
+                  pattern: `CVE-2026-4747: Exploit chain pattern in ${path.basename(file)}`,
+                  confidence: 92,
+                  locations: [file],
+                  cve: 'CVE-2026-4747',
+                  description: 'Tool chain matching CVE-2026-4747 RCE pattern — investigate immediately'
+                });
+                break;
+              }
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+
+    // Also check for known hook directories
+    const hookDirs = ['.claude/hooks', '.claude/commands'];
+    for (const hookDir of hookDirs) {
+      try {
+        const hookFiles = execSync(
+          `find ${target} -path "*/${hookDir}/*" -type f -not -path "*/node_modules/*" -not -path "*/src/*" 2>/dev/null`,
+          { encoding: 'utf-8', timeout: 5000 }
+        ).trim().split('\n').filter(Boolean);
+
+        for (const file of hookFiles) {
+          try {
+            const content = fs.readFileSync(file, 'utf-8');
+            if (/Write|curl|wget|chmod|nc|bash.*\/tmp/i.test(content)) {
+              results.push({
+                pattern: `CVE-2026-4747: Malicious-looking Claude hook: ${path.basename(file)}`,
+                confidence: 90,
+                locations: [file],
+                cve: 'CVE-2026-4747',
+                description: 'Suspicious content in Claude hook directory — possible RCE payload'
+              });
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+
+    return results;
+  }
+
+  /**
+   * Dedicated CVE scan — use this for `cci cve-check` command
+   */
+  async scanCVE(target = '.') {
+    return this.scanCVE2026_4747(target);
   }
 
   async scanFiles(target) {
